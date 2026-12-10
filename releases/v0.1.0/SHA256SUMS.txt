@@ -2,5 +2,6 @@
 4eab86277668bb26db29a9cb3d0603e7f573f1d0bd34eea7fd5ef4ae16eba3b5  AutoLight-0.1.0-linux-arm64.tar.gz
 f5739a147e7eb99f36486104b65bdc6aeb23308320d6a1f7bb7d29bfe0ef0231  AutoLight-0.1.0-mac-amd64.zip
 015183419716b7edd92d6eaaeb67cca183e5840c233dece92d79aaadaa141e62  AutoLight-0.1.0-mac-arm64.zip
+e25f8d0b0ef9b74414a718266cfbcc38a5accde34dc84613794aab9acc23a2a1  AutoLight-0.1.0-quellcode.zip
 5ccca1612c0c9f3d0adb223836dda9cf152c2c7432ea061759b593da1670c4d9  AutoLight-0.1.0-windows-amd64.zip
 eada715730415b8bbbe0b79ebaa944ef7482b892b88e81302e6e0d8396033adb  AutoLight-0.1.0-windows-arm64.zip

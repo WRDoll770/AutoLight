@@ -30,6 +30,14 @@ AutoLight hört die Musik und steuert dazu passend deine Lampen: automatisch, im
 
 **Linux:** Archiv entpacken und `./installieren.sh` ausführen (ohne root), oder `./autolight` direkt starten. Benötigt ALSA (`libasound2`).
 
+## Aus dem Quellcode bauen
+
+`AutoLight-0.1.0-quellcode.zip` enthält den Quellcode samt Icon und trainierter KI. Mit [Rust](https://rustup.rs) (getestet mit 1.98 und 1.100) im entpackten Ordner:
+
+    cargo build --release
+
+Das Programm liegt danach in `target/release/`. Unter Debian und Ubuntu vorher installieren: `sudo apt install build-essential pkg-config libasound2-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev`.
+
 ## Wenn AutoLight dort schon benutzt wurde
 
 Ein vorhandenes Training bleibt erhalten und hat Vorrang vor der mitgelieferten KI. Soll stattdessen das Training eines anderen Computers gelten: dort im Tab „KI-Training“ auf „Für anderen Computer einpacken…“ klicken und die ZIP-Datei hier mit „Von anderem Computer übernehmen…“ laden. Das bisherige Training wird vorher gesichert.
