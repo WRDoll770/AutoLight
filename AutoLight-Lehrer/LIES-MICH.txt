@@ -1,0 +1,81 @@
+AutoLight-Lehrer – BeatNet und all-in-one trainieren AutoLight
+================================================================
+
+Was er macht
+------------
+Der Lehrer hört sich jeden Song in AutoLights KI-Training an und bringt AutoLight zwei Dinge bei:
+
+1. Beat-Raster (all-in-one, BeatNet als Gegenprobe)
+   all-in-one findet Tempo, Schläge und die „1“ des Takts. Passt ein festes Tempo auf den Song und
+   bestätigt BeatNet das Tempo und die Schläge, wird das Raster in AutoLight bestätigt
+   („✔ bestätigt von all-in-one“). all-in-one hört den ganzen Song auf einmal und lag auf deinen
+   eigenen Rastern richtig (Tempo und die 1); BeatNet ist für Live-Betrieb gebaut, hört nur
+   „rückwärts“ und springt öfter für eine Weile auf den Offbeat – als alleiniger Lehrer setzte es
+   nur bei 4 von 52 Songs ein Raster, mit all-in-one sind es 46.
+   AutoLight lernt daraus Tempobereich, Versatz (damit das Licht genau auf dem Kick kommt) und
+   woran es die 1 erkennt: dafür trainiert AutoLight im Hintergrund eine kleine KI (Klang,
+   Akzente, Akkord- und Basswechsel pro Schlag). Sie wird nur benutzt, wenn sie auf Songs, die
+   sie nicht gelernt hat, besser ist als die alten Gewichte – das KI-Training zeigt beide Werte.
+
+2. Phrasen (all-in-one)
+   all-in-one findet, wo neue Teile beginnen. Daraus lernt AutoLight, woran es den Start einer
+   8-Takt-Phrase erkennt (dort wechselt das Licht die Szene).
+
+Deine eigene Arbeit hat immer Vorrang:
+  - Ein Raster, das du selbst bestätigt hast, wird nie verändert.
+  - Bei Songs, die du korrigiert und trainiert hast, lernt AutoLight die Phrasen aus DEINEN
+    Abschnitten, nicht aus all-in-one.
+  - Alles erscheint im KI-Training und lässt sich dort prüfen („Hier anhören“ mit Klick) und
+    mit „Raster der Analyse wiederherstellen“ zurücknehmen.
+
+Songs, deren Tempo sich ändert oder die geschnitten sind (viele Mashups), bekommen kein
+Raster: AutoLight kennt nur ein festes Tempo pro Song. Der Lehrer sagt bei jedem Song, warum.
+
+Einmalig einrichten (ca. 10 Minuten)
+------------------------------------
+Voraussetzung: die Ordner BeatNet-main und all-in-one-main liegen neben diesem Ordner, und
+Python 3.13 ist installiert (sonst: brew install python@3.13).
+
+    cd ~/Desktop/AutoLight/AutoLight-Lehrer
+    ./einrichten.sh
+
+Benutzen
+--------
+1. AutoLight starten (MCP muss eingeschaltet sein – ist es standardmäßig, Port 3917).
+2. Im Terminal:
+
+       cd ~/Desktop/AutoLight/AutoLight-Lehrer
+       .venv/bin/python lehrer.py --trocken     (zeigt nur, was passieren würde)
+       .venv/bin/python lehrer.py               (trainiert wirklich)
+
+   Beim ersten Mal lädt all-in-one seine Modelle aus dem Internet (einmalig, ca. 300 MB). Es
+   rechnet mehrere Songs gleichzeitig, jeder ist nach gut 2 Minuten fertig und wird sofort in
+   AutoLight eingelernt. Die Ergebnisse werden gemerkt (AutoLight/Lehrer-Cache),
+   ein zweiter Lauf geht schnell.
+3. AutoLight analysiert die Songs danach im Hintergrund neu und lernt dabei weiter. Den Stand
+   zeigt das KI-Training unten im Raster-Bereich.
+
+Optionen:  --songs 3,7,12   nur diese Songs
+           --nur raster      nur das Raster  --nur phrasen   nur die Phrasen
+           --gleichzeitig 6  so viele Songs gleichzeitig (Standard: so viele, wie Kerne und
+                             Arbeitsspeicher hergeben – hier 6, ca. 2,5 Songs pro Minute)
+           --port 3917       anderer MCP-Port
+           --min-konstant 0.85   wie viele Schläge auf ein festes Tempo passen müssen
+           --warten          Songs, die AutoLight gerade noch analysiert, nicht überspringen
+           --neu             auch Songs, die der Lehrer schon eingelernt hat (sonst übersprungen,
+                             so kann ein abgebrochener Lauf einfach neu gestartet werden)
+
+Neue Songs dazu
+---------------
+Songs im KI-Training hinzufügen (oder per MCP add_songs), danach den Lehrer noch einmal laufen
+lassen – er macht nur die neuen. Die Liste der 200 Party-Songs vom ersten Mac-Training steht in
+party200.json.
+
+Training vom anderen Computer übernehmen, ohne die Songs hier zu verlieren
+--------------------------------------------------------------------------
+AutoLight schließen, dann:
+
+    ~/Desktop/AutoLight/AutoLight.app/Contents/MacOS/autolight --import <Trainings-ZIP>
+
+Wie „Von anderem Computer übernehmen …“ im Menü (das Bisherige kommt in einen Sicherungsordner),
+aber die Songs, die hier schon im Training waren, bleiben dabei.

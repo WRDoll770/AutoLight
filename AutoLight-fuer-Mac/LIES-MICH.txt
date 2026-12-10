@@ -1,0 +1,39 @@
+AutoLight – auf einem anderen Computer weitertrainieren
+=======================================================
+
+In dieser ZIP-Datei ist alles, was du brauchst:
+  Quellcode/         AutoLight selbst (zum Bauen auf dem Mac oder einem anderen PC)
+  AutoLight-Daten/   deine Trainings-Songs mit allen Korrekturen, das KI-Modell,
+                     das gelernte Beat-Raster, deine Show und (falls mitgepackt) die Musik
+
+Auf dem Mac (einmalig, ca. 10 Minuten)
+--------------------------------------
+1. Diese ZIP-Datei an einen festen Ort legen (z. B. Dokumente) und mit Doppelklick entpacken.
+2. Das Programm „Terminal“ öffnen (Spotlight: Cmd+Leertaste, „Terminal“).
+3. Apples Entwicklerwerkzeuge installieren (falls noch nicht da):
+       xcode-select --install
+4. Rust installieren (die Programmiersprache von AutoLight), dann das Terminal neu öffnen:
+       curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+5. In den Quellcode-Ordner wechseln: „cd “ tippen (mit Leerzeichen), den Ordner „Quellcode“
+   aus dem Finder ins Terminal ziehen, Enter drücken.
+6. AutoLight bauen (beim ersten Mal ein paar Minuten):
+       cargo build --release
+7. AutoLight starten:
+       ./target/release/autolight
+   Der Mac fragt, ob das Terminal das Mikrofon benutzen darf: erlauben (sonst hört AutoLight
+   nichts). Später startest du AutoLight wieder mit Schritt 5 und 7.
+
+Training übernehmen
+-------------------
+8. In AutoLight: Tab „KI-Training“ → links „📥 Von anderem Computer übernehmen…“ → diese
+   ZIP-Datei auswählen.
+   Danach sind alle Songs mit deinen Korrekturen, das KI-Modell, das Beat-Raster und die Show
+   da. Die Musik landet in deinem Benutzerordner unter AutoLight/Musik. Was vorher auf dem
+   Mac war, liegt sicherheitshalber in AutoLight/Sicherung-….
+
+Ohne Musik eingepackt? Dann kannst du trotzdem beschriften und trainieren (die Analyse ist
+dabei). Nur Anhören, Klick-Metronom und neu Analysieren brauchen die Musikdatei – füge den
+Song dafür auf dem Mac neu hinzu.
+
+Zurück auf den Windows-PC: auf dem Mac „📦 Für anderen Computer einpacken…“, auf dem PC
+„Von anderem Computer übernehmen…“.

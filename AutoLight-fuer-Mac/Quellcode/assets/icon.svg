@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2c2148"/><stop offset="1" stop-color="#0d0c16"/>
+    </linearGradient>
+    <linearGradient id="beam" gradientUnits="userSpaceOnUse" x1="512" y1="400" x2="512" y2="850">
+      <stop offset="0" stop-color="#e9dcff" stop-opacity=".95"/>
+      <stop offset=".35" stop-color="#a56bff" stop-opacity=".6"/>
+      <stop offset="1" stop-color="#965aff" stop-opacity=".12"/>
+    </linearGradient>
+    <linearGradient id="bar" gradientUnits="userSpaceOnUse" x1="0" y1="560" x2="0" y2="820">
+      <stop offset="0" stop-color="#ffffff"/><stop offset=".45" stop-color="#ff9ad0"/><stop offset="1" stop-color="#ff5078"/>
+    </linearGradient>
+    <linearGradient id="head" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4f0ff"/><stop offset="1" stop-color="#b9a8e6"/>
+    </linearGradient>
+    <radialGradient id="glow" gradientUnits="userSpaceOnUse" cx="512" cy="410" r="250">
+      <stop offset="0" stop-color="#b98cff" stop-opacity=".75"/><stop offset="1" stop-color="#965aff" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="c"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+  </defs>
+  <g clip-path="url(#c)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#bg)"/>
+    <circle cx="512" cy="410" r="250" fill="url(#glow)"/>
+    <path d="M430 400 L594 400 L836 850 L188 850 Z" fill="url(#beam)"/>
+    <!-- Traverse, Bügel und Kopf des Scheinwerfers -->
+    <rect x="100" y="168" width="824" height="34" fill="#6d5c9c"/>
+    <path d="M372 350 V262 Q372 232 402 232 H622 Q652 232 652 262 V350" fill="none" stroke="#8f7cc6" stroke-width="36" stroke-linecap="round"/>
+    <rect x="474" y="186" width="76" height="50" rx="10" fill="#8f7cc6"/>
+    <path d="M440 276 H584 Q606 276 609 298 L622 388 Q624 412 600 412 H424 Q400 412 402 388 L415 298 Q418 276 440 276 Z" fill="url(#head)"/>
+    <!-- Equalizer im Licht -->
+    <g fill="url(#bar)">
+      <rect x="284" y="724" width="72" height="96" rx="24"/>
+      <rect x="380" y="640" width="72" height="180" rx="24"/>
+      <rect x="476" y="560" width="72" height="260" rx="24"/>
+      <rect x="572" y="668" width="72" height="152" rx="24"/>
+      <rect x="668" y="708" width="72" height="112" rx="24"/>
+    </g>
+  </g>
+</svg>
