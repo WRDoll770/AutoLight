@@ -11,13 +11,16 @@ mod grid;
 mod library;
 mod math;
 mod mcp;
+mod midi;
 mod model;
 mod mvr;
+mod osc;
 mod output;
 mod songs;
 mod state;
 mod train_mcp;
 mod transfer;
+mod usbdmx;
 mod view3d;
 
 use std::path::PathBuf;
@@ -175,6 +178,43 @@ fn main() {
             }
         }
     }
+    // screenshot preview of single fixtures: AL_PREVIEW_DMX="Spot1=200,56,64;Wash2=80,0,128" holds
+    // those DMX values on the fixture named so (first word), from its first channel on
+    if let Some(spec) = std::env::var("AL_PREVIEW_DMX").ok().filter(|_| shot) {
+        for part in spec.split(';') {
+            let Some((name, vals)) = part.split_once('=') else { continue };
+            let Some(f) = core.show.fixtures.iter().find(|f| f.name.split_whitespace().next() == Some(name.trim())) else { continue };
+            let bytes = vals.split(',').filter_map(|v| v.trim().parse::<u8>().ok()).collect();
+            core.dmx_hold.insert(f.id, bytes);
+        }
+    }
+    // AL_PREVIEW_SOLO="Spot1,Wash2": only these fixtures light up in the screenshot
+    if let Some(names) = std::env::var("AL_PREVIEW_SOLO").ok().filter(|_| shot) {
+        let names: Vec<&str> = names.split(',').map(str::trim).collect();
+        core.preview_solo = core.show.fixtures.iter().filter(|f| f.name.split_whitespace().next().is_some_and(|n| names.contains(&n))).map(|f| f.id).collect();
+    }
+    // AL_PREVIEW_CAMVIEWS="Bühne,Publikum,Oben": saved camera views to show in the Live tab
+    if let Some(names) = std::env::var("AL_PREVIEW_CAMVIEWS").ok().filter(|_| shot) {
+        for (i, name) in names.split(',').enumerate() {
+            let id = core.show.new_id();
+            let v = model::CameraView { id, name: name.trim().into(), yaw: 0.55 + 1.3 * i as f32, pitch: 0.3 + 0.2 * i as f32, dist: 8.0 + 3.0 * i as f32, target: [0.0, 1.1, 0.0], ..Default::default() };
+            core.show.camera_views.push(v);
+        }
+    }
+    // AL_PREVIEW_MIDI="36=flash,37=tap,c7=master": MIDI keys (notes) and knobs (c + CC) as mapped
+    if let Some(spec) = std::env::var("AL_PREVIEW_MIDI").ok().filter(|_| shot) {
+        for part in spec.split(',') {
+            let Some((k, v)) = part.split_once('=') else { continue };
+            let k = k.trim();
+            if let Some(cc) = k.strip_prefix('c').and_then(|x| x.parse::<u8>().ok()) {
+                core.show.midi.cc.insert(cc, v.trim().into());
+                core.midi.cc.insert(cc, 90);
+            } else if let Ok(n) = k.parse::<u8>() {
+                core.show.midi.notes.insert(n, v.trim().into());
+                core.midi.seen_notes.insert(n);
+            }
+        }
+    }
     let shared = Arc::new(Mutex::new(core));
 
     engine::spawn(shared.clone());
@@ -182,6 +222,11 @@ fn main() {
     songs::ensure_worker(&shared);
     if !preview_nodes {
         output::spawn(shared.clone());
+    }
+    if !shot {
+        usbdmx::spawn(shared.clone());
+        osc::spawn(shared.clone());
+        midi::spawn(shared.clone());
     }
     if mcp_enabled {
         mcp::start_server(shared.clone(), mcp_port);
@@ -229,3 +274,4 @@ fn main() {
         eprintln!("AutoLight konnte nicht starten: {e}");
     }
 }
+

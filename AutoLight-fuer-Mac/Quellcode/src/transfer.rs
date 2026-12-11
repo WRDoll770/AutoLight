@@ -476,7 +476,18 @@ mod tests {
     #[test]
     fn source_code_is_inside() {
         let names: Vec<&str> = SOURCES.iter().map(|(n, _)| *n).collect();
-        for need in ["Cargo.toml", "Cargo.lock", "build.rs", "src/main.rs", "src/transfer.rs", "assets/icon.png", "assets/icon.ico", "assets/ki-start.zip"] {
+        for need in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "build.rs",
+            "src/main.rs",
+            "src/transfer.rs",
+            "assets/icon.png",
+            "assets/icon.ico",
+            "assets/ki-start.zip",
+            "CHANGELOG.md",
+            "docs/ERWEITERUNGEN.md",
+        ] {
             assert!(names.contains(&need), "{need} missing from {names:?}");
         }
     }

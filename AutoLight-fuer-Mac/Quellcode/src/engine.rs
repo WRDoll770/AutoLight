@@ -1003,7 +1003,7 @@ pub fn tick(core: &mut Core, dt: f32) {
 }
 
 fn render(core: &mut Core) {
-    let Core { show, control, programmer, director, live, dmx, analysis, .. } = core;
+    let Core { show, control, programmer, director, live, dmx, dmx_hold, preview_solo, analysis, .. } = core;
     let clock = director.clock;
     let ctx = Ctx { show, clock };
     let mut order: Vec<usize> = (0..show.fixtures.len()).collect();
@@ -1068,6 +1068,11 @@ fn render(core: &mut Core) {
     }
 
     // masters
+    // held from the screen or from a MIDI pad
+    let strobe_hold = control.strobe_hold || control.pad_strobe;
+    let random_hold = control.random_strobe_hold || control.pad_random;
+    let flash = control.flash || control.pad_flash;
+    let blackout = control.blackout || control.pad_blackout;
     // brightness follows the master and the music, never the intensity fader
     let bright = control.master * (0.6 + 0.4 * director.music_level);
     let t_secs = analysis.at.elapsed().as_secs_f64() + analysis.beat_pos * 60.0 / analysis.bpm.max(30.0) as f64;
@@ -1083,11 +1088,11 @@ fn render(core: &mut Core) {
         if is_strobe_unit && v.strobe <= 0.01 && v.fx_gate.is_none() {
             v.dimmer = 0.0;
         }
-        if control.strobe_hold {
+        if strobe_hold {
             v.strobe = 0.85;
             v.dimmer = control.master;
         }
-        if control.random_strobe_hold && !control.strobe_hold {
+        if random_hold && !strobe_hold {
             // about a third of the fixtures flash, 12 random flashes per second
             let step = (t_secs * 12.0).floor() as i64;
             let lit = hash01(f.id, step as u64) < 0.33 && fract(t_secs * 12.0) < 0.5;
@@ -1095,17 +1100,17 @@ fn render(core: &mut Core) {
             v.fx_gate = Some(if lit { 1.0 } else { 0.0 });
             v.dimmer = if lit { control.master } else { 0.0 };
         }
-        if control.flash {
+        if flash {
             v.dimmer = 1.0;
             v.strobe = 0.0;
             v.color = [1.0, 1.0, 1.0];
         }
-        if director.stopped && !control.strobe_hold && !control.random_strobe_hold {
+        if director.stopped && !strobe_hold && !random_hold {
             // frozen: everything else stays as it is (the clock stands still), but a running
             // strobe would keep flashing on its own, so it stops
             v.strobe = 0.0;
         }
-        if control.blackout {
+        if blackout || (!preview_solo.is_empty() && !preview_solo.contains(&f.id)) {
             v.dimmer = 0.0;
         }
         // virtual strobe for fixtures without a shutter channel
@@ -1152,6 +1157,13 @@ fn render(core: &mut Core) {
                 None => channel_value(ch, mode, ty, v),
             };
             write_channel(uni, f.address, ch, val);
+        }
+        if let Some(hold) = dmx_hold.get(&f.id) {
+            for (i, b) in hold.iter().enumerate() {
+                if let Some(x) = uni.get_mut(f.address as usize + i - 1) {
+                    *x = *b;
+                }
+            }
         }
     }
     *dmx = out;

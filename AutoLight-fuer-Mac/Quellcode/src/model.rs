@@ -584,6 +584,23 @@ pub struct RefPoint {
     pub pos: [f32; 3],
 }
 
+/// Which sides of the room stop the beams in the stage view (the floor always does).
+/// Side walls are at ±width/2, back = stage side (−z), front = audience side (+z).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Walls {
+    pub sides: bool,
+    pub back: bool,
+    pub front: bool,
+    pub ceiling: bool,
+}
+
+impl Default for Walls {
+    fn default() -> Self {
+        Walls { sides: false, back: false, front: false, ceiling: false }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Scenes
 
@@ -926,7 +943,59 @@ pub struct NetConfig {
     pub fps: u32,
     pub auto_discovery: bool,
     pub manual_nodes: Vec<ManualNode>,
+    /// DMX straight out of a USB interface (Eurolite USB-DMX512 PRO, Enttec DMX USB Pro)
+    pub usb: UsbConfig,
+    /// OSC messages to a console or other software (grandMA3 commands or generic values)
+    pub osc: crate::osc::OscConfig,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UsbDriver {
+    #[default]
+    Aus,
+    /// Eurolite USB-DMX512 PRO (cable / MK2): Enttec Pro protocol at 250 000 baud
+    EurolitePro,
+    /// Enttec DMX USB Pro: the same protocol at 57 600 baud
+    EnttecPro,
+    /// a plain FTDI USB-serial adapter with an RS-485 driver (Enttec Open DMX USB and its
+    /// many clones): raw DMX, the computer makes the break itself
+    OpenDmx,
+}
+
+impl UsbDriver {
+    pub const ALL: [UsbDriver; 4] = [UsbDriver::Aus, UsbDriver::EurolitePro, UsbDriver::EnttecPro, UsbDriver::OpenDmx];
+    pub fn label(self) -> &'static str {
+        match self {
+            UsbDriver::Aus => "Aus",
+            UsbDriver::EurolitePro => "Eurolite USB-DMX512 PRO",
+            UsbDriver::EnttecPro => "Enttec DMX USB Pro",
+            UsbDriver::OpenDmx => "FTDI-Adapter (Open DMX, generisch)",
+        }
+    }
+    pub fn baud(self) -> u32 {
+        match self {
+            UsbDriver::EnttecPro => 57_600,
+            _ => 250_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsbConfig {
+    pub driver: UsbDriver,
+    /// serial port, e.g. "/dev/cu.usbserial-XXXXXXXX"; empty = find it
+    pub port: String,
+    /// which universe of the show goes out of the cable
+    pub universe: u32,
+}
+
+impl Default for UsbConfig {
+    fn default() -> Self {
+        UsbConfig { driver: UsbDriver::Aus, port: String::new(), universe: 1 }
+    }
+}
+
 
 impl Default for NetConfig {
     fn default() -> Self {
@@ -941,7 +1010,29 @@ impl Default for NetConfig {
             fps: 40,
             auto_discovery: true,
             manual_nodes: vec![],
+            usb: UsbConfig::default(),
+            osc: Default::default(),
         }
+    }
+}
+
+/// A saved camera position of the Live view (switched with buttons, keys 1-9 or MIDI).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CameraView {
+    pub id: u64,
+    pub name: String,
+    /// "3d", "top" or "front"
+    pub mode: String,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub dist: f32,
+    pub target: [f32; 3],
+}
+
+impl Default for CameraView {
+    fn default() -> Self {
+        CameraView { id: 0, name: "Ansicht".into(), mode: "3d".into(), yaw: 0.55, pitch: 0.42, dist: 17.0, target: [0.0, 1.6, 1.0] }
     }
 }
 
@@ -951,11 +1042,17 @@ pub struct AudioConfig {
     /// "" = demo signal, otherwise input device name.
     pub device: String,
     pub gain: f32,
+    /// A detected (or tapped) tempo below this is doubled: in EDM and other fast music such a
+    /// tempo means only every second beat was heard. 0 = off (the default).
+    pub min_bpm: f32,
 }
+
+/// Limit used when the doubling is switched on in the Audio tab.
+pub const DEFAULT_MIN_BPM: f32 = 100.0;
 
 impl Default for AudioConfig {
     fn default() -> Self {
-        AudioConfig { device: String::new(), gain: 1.0 }
+        AudioConfig { device: String::new(), gain: 1.0, min_bpm: 0.0 }
     }
 }
 
@@ -973,11 +1070,18 @@ pub struct Show {
     pub net: NetConfig,
     pub audio: AudioConfig,
     pub stage: [f32; 3],
+    pub walls: Walls,
     pub next_id: u64,
     pub mcp_enabled: bool,
     pub mcp_port: u16,
     /// which set of built-in scenes this show has seen (newer sets are added once on load)
     pub preset_version: u32,
+    /// MIDI controller and what its keys and faders do
+    pub midi: crate::midi::MidiConfig,
+    /// show the buttons and help for teaching the AI model (can be hidden once it is trained)
+    pub ai_training_ui: bool,
+    /// saved camera positions of the Live view
+    pub camera_views: Vec<CameraView>,
 }
 
 impl Default for Show {
@@ -991,10 +1095,14 @@ impl Default for Show {
             net: NetConfig::default(),
             audio: AudioConfig::default(),
             stage: [10.0, 5.0, 8.0],
+            walls: Walls::default(),
             next_id: 1,
             mcp_enabled: true,
             mcp_port: 3917,
             preset_version: 0,
+            midi: crate::midi::MidiConfig::default(),
+            ai_training_ui: true,
+            camera_views: vec![],
         }
     }
 }

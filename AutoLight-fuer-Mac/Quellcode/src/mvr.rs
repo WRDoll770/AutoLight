@@ -431,7 +431,7 @@ pub fn export_bytes(show: &Show) -> Result<Vec<u8>, String> {
     let key = if show.name.is_empty() { "AutoLight".to_string() } else { show.name.clone() };
     let mut x = String::new();
     x += "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\" ?>\n";
-    x += "<GeneralSceneDescription verMajor=\"1\" verMinor=\"6\" provider=\"AutoLight\" providerVersion=\"0.1.0\">\n";
+    x += &format!("<GeneralSceneDescription verMajor=\"1\" verMinor=\"6\" provider=\"AutoLight\" providerVersion=\"{}\">\n", env!("CARGO_PKG_VERSION"));
     x += "  <UserData/>\n  <Scene>\n    <AUXData/>\n    <Layers>\n";
     x += &format!("      <Layer name=\"{}\" uuid=\"{}\">\n        <ChildList>\n", esc(&key), uuid(&format!("{key}/layer")));
     for p in &show.points {
