@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "midi_ui.rs"]
+mod midi_ui;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Live,
@@ -24,11 +27,12 @@ enum Tab {
     Network,
     Audio,
     Training,
+    Midi,
     Ai,
 }
 
 impl Tab {
-    const ALL: [Tab; 9] = [Tab::Live, Tab::Patch, Tab::Stage, Tab::Align, Tab::Scenes, Tab::Network, Tab::Audio, Tab::Training, Tab::Ai];
+    const ALL: [Tab; 10] = [Tab::Live, Tab::Patch, Tab::Stage, Tab::Align, Tab::Scenes, Tab::Network, Tab::Audio, Tab::Midi, Tab::Training, Tab::Ai];
     fn label(self) -> &'static str {
         match self {
             Tab::Live => "Live",
@@ -39,6 +43,7 @@ impl Tab {
             Tab::Network => "Netzwerk",
             Tab::Audio => "Audio",
             Tab::Training => "KI-Training",
+            Tab::Midi => "MIDI",
             Tab::Ai => "KI / MCP",
         }
     }
@@ -172,6 +177,7 @@ pub struct AutoLightApp {
     actions: Vec<Action>,
     mcp_started: bool,
     start: Instant,
+    midi: midi_ui::MidiUi,
 }
 
 impl AutoLightApp {
@@ -189,11 +195,19 @@ impl AutoLightApp {
             c.show.fixtures.first().map(|f| f.id)
         };
         let cam_stage = Camera { mode: ViewMode::Top, labels: true, ..Default::default() };
+        // screenshots: AL_PREVIEW_CAM="yaw,pitch,dist,x,y,z" for the Live view
+        let mut cam_live = Camera::default();
+        if let Some(v) = std::env::var("AL_PREVIEW_CAM").ok().filter(|_| screenshot.is_some()) {
+            let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if n.len() == 6 {
+                cam_live = Camera { yaw: n[0], pitch: n[1], dist: n[2], target: crate::math::V3::new(n[3], n[4], n[5]), ..Default::default() };
+            }
+        }
         let cam_align = Camera { labels: true, ..Default::default() };
         AutoLightApp {
             shared,
             tab: Tab::Live,
-            cam_live: Camera::default(),
+            cam_live,
             cam_stage,
             cam_align,
             sel_fixtures: first_fixture.into_iter().collect(),
@@ -235,6 +249,7 @@ impl AutoLightApp {
             actions: vec![],
             mcp_started,
             start: Instant::now(),
+            midi: Default::default(),
         }
     }
 
@@ -250,6 +265,7 @@ impl AutoLightApp {
             "audio" => Tab::Audio,
             "training" | "ki-training" => Tab::Training,
             "ai" | "mcp" => Tab::Ai,
+            "midi" => Tab::Midi,
             _ => Tab::Live,
         };
         if self.tab == Tab::Scenes {
@@ -568,10 +584,15 @@ impl AutoLightApp {
     fn top_bar(&mut self, ui: &mut egui::Ui, c: &mut Core) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("AutoLight").size(22.0).strong().color(ACCENT));
-            ui.add_space(12.0);
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
             for t in Tab::ALL {
+                // the training page only while the training aids are switched on
+                if t == Tab::Training && !c.show.ai_training_ui && self.tab != Tab::Training {
+                    continue;
+                }
                 let sel = self.tab == t;
-                let txt = RichText::new(t.label()).size(15.0);
+                let txt = RichText::new(t.label()).size(14.0);
                 if ui.selectable_label(sel, if sel { txt.strong() } else { txt }).clicked() {
                     self.tab = t;
                 }
@@ -630,6 +651,104 @@ impl AutoLightApp {
 
     // -------------------------------------------------------------------
     // Live
+
+    /// Switching between saved camera views of the Live view: MIDI pads (any tab) and the
+    /// number keys 1-9 (on the Live tab, while no text is being typed).
+    fn camera_requests(&mut self, c: &mut Core, ctx: &egui::Context) {
+        let n = c.show.camera_views.len();
+        let cur = c.show.camera_views.iter().position(|v| self.cam_live.shows(v));
+        let mut want: Option<usize> = match c.camera_request.take().as_deref() {
+            None => None,
+            Some(_) if n == 0 => None,
+            Some("cam_next") => Some(cur.map(|i| (i + 1) % n).unwrap_or(0)),
+            Some("cam_prev") => Some(cur.map(|i| (i + n - 1) % n).unwrap_or(n - 1)),
+            Some(k) => k.strip_prefix("cam:").and_then(|x| x.parse::<u64>().ok()).and_then(|id| c.show.camera_views.iter().position(|v| v.id == id)),
+        };
+        if self.tab == Tab::Live && !ctx.egui_wants_keyboard_input() {
+            const KEYS: [egui::Key; 9] =
+                [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
+            ctx.input(|i| {
+                for (k, key) in KEYS.iter().enumerate() {
+                    if i.key_pressed(*key) && i.modifiers.is_none() {
+                        want = Some(k);
+                    }
+                }
+            });
+        }
+        if let Some(v) = want.and_then(|i| c.show.camera_views.get(i)) {
+            self.cam_live.go_to(v);
+        }
+        c.camera_active = c.show.camera_views.iter().find(|v| self.cam_live.shows(v)).map(|v| v.id);
+    }
+
+    /// The row of saved camera views above the Live view.
+    fn camera_row(&mut self, ui: &mut egui::Ui, c: &mut Core) {
+        let mut go: Option<usize> = None;
+        let mut overwrite: Option<usize> = None;
+        let mut remove: Option<usize> = None;
+        let mut swap: Option<(usize, usize)> = None;
+        let n = c.show.camera_views.len();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Kamera").color(Color32::GRAY));
+            for (i, v) in c.show.camera_views.iter_mut().enumerate() {
+                let on = self.cam_live.shows(v);
+                let text = if i < 9 { format!("{}  {}", i + 1, v.name) } else { v.name.clone() };
+                let r = ui.add(egui::Button::new(text).selected(on)).on_hover_text(if i < 9 {
+                    format!("Taste {} · Rechtsklick: umbenennen, neu speichern, verschieben, löschen", i + 1)
+                } else {
+                    "Rechtsklick: umbenennen, neu speichern, verschieben, löschen".to_string()
+                });
+                if r.clicked() {
+                    go = Some(i);
+                }
+                r.context_menu(|ui| {
+                    ui.label("Name");
+                    ui.text_edit_singleline(&mut v.name);
+                    if ui.button("Aktuelle Ansicht hier speichern").clicked() {
+                        overwrite = Some(i);
+                        ui.close();
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(i > 0, egui::Button::new("◀ nach vorne")).clicked() {
+                            swap = Some((i, i - 1));
+                        }
+                        if ui.add_enabled(i + 1 < n, egui::Button::new("nach hinten ▶")).clicked() {
+                            swap = Some((i, i + 1));
+                        }
+                    });
+                    if ui.button("Löschen").clicked() {
+                        remove = Some(i);
+                        ui.close();
+                    }
+                });
+            }
+            let hint = if n == 0 {
+                "Speichert, wie die Kamera gerade steht. Danach wechselst du per Klick, mit den Tasten 1–9 oder mit einem MIDI-Pad dorthin."
+            } else {
+                "Speichert, wie die Kamera gerade steht, als weitere Ansicht."
+            };
+            if ui.button(if n == 0 { "+ Ansicht speichern" } else { "+" }).on_hover_text(hint).clicked() {
+                let id = c.show.new_id();
+                let name = format!("Ansicht {}", n + 1);
+                c.show.camera_views.push(self.cam_live.save_as(id, name));
+            }
+        });
+        if let Some(i) = go {
+            let v = c.show.camera_views[i].clone();
+            self.cam_live.go_to(&v);
+        }
+        if let Some(i) = overwrite {
+            let v = &c.show.camera_views[i];
+            let new = self.cam_live.save_as(v.id, v.name.clone());
+            c.show.camera_views[i] = new;
+        }
+        if let Some((a, b)) = swap {
+            c.show.camera_views.swap(a, b);
+        }
+        if let Some(i) = remove {
+            c.show.camera_views.remove(i);
+        }
+    }
 
     fn live_tab(&mut self, ui: &mut egui::Ui, c: &mut Core) {
         egui::Panel::left("live_left").resizable(false).exact_size(250.0).show(ui, |ui| {
@@ -692,8 +811,10 @@ impl AutoLightApp {
                 meter(ui, "Bass", (a.bass * 1.6).min(1.0), Color32::from_rgb(255, 80, 120));
                 meter(ui, "Höhen", (a.high * 4.0).min(1.0), Color32::from_rgb(90, 200, 255));
                 meter(ui, "Regie-Pegel", c.director.level, ACCENT);
-                ui.add_space(4.0);
-                teach_buttons(ui, c, true);
+                if c.show.ai_training_ui {
+                    ui.add_space(4.0);
+                    teach_buttons(ui, c, true);
+                }
                 if let Some(e) = &a.error {
                     ui.colored_label(Color32::LIGHT_RED, e);
                 }
@@ -720,6 +841,7 @@ impl AutoLightApp {
         });
         egui::CentralPanel::default().show(ui, |ui| {
             view3d::toolbar(ui, &mut self.cam_live, &[ViewMode::Persp, ViewMode::Top, ViewMode::Front], false, false);
+            self.camera_row(ui, c);
             let opts = ViewOpts { selected: &[], highlight_point: None, edit: false, multi: false, aim: false };
             let t = self.start.elapsed().as_secs_f64();
             let live = c.live.clone();
@@ -1130,6 +1252,14 @@ impl AutoLightApp {
                     for k in 0..3 {
                         ui.add(egui::DragValue::new(&mut c.show.stage[k]).speed(0.1).range(2.0..=60.0).suffix(" m"));
                     }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Wände:").on_hover_text("Hier enden die Lichtstrahlen in der Ansicht (der Boden immer).");
+                    let w = &mut c.show.walls;
+                    ui.checkbox(&mut w.sides, "Seiten");
+                    ui.checkbox(&mut w.back, "hinter der Bühne/DJ");
+                    ui.checkbox(&mut w.front, "gegenüber");
+                    ui.checkbox(&mut w.ceiling, "Decke");
                 });
                 ui.separator();
                 ui.label(RichText::new("Austausch mit Pult / Visualizer").strong());
@@ -1822,7 +1952,7 @@ impl AutoLightApp {
     fn network_tab(&mut self, ui: &mut egui::Ui, c: &mut Core) {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("net").show(ui, |ui| {
-                ui.heading("DMX-Ausgabe über das Netzwerk");
+                ui.heading("DMX-Ausgabe");
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let txt = if c.output_enabled { "Ausgabe aktiv" } else { "Ausgabe gestoppt" };
@@ -1881,6 +2011,8 @@ impl AutoLightApp {
                     "Universen in Benutzung: {}",
                     c.show.universes().iter().map(|u| format!("U{u} (Art-Net {}, sACN {u})", artnet_label(*u, zero))).collect::<Vec<_>>().join(", ")
                 ));
+                ui.separator();
+                usb_and_osc(ui, c);
                 ui.separator();
                 ui.heading(format!("Gefundene Nodes ({})", c.net.nodes.len()));
                 if c.net.nodes.is_empty() {
@@ -2085,6 +2217,16 @@ impl AutoLightApp {
                                 c.audio_ctl.nudge += 0.05;
                             }
                         });
+                        // EDM hardly ever goes below 100 BPM: a slower tempo is half-time detection
+                        ui.horizontal(|ui| {
+                            let mut on = c.show.audio.min_bpm > 1.0;
+                            if ui.checkbox(&mut on, "Verdoppeln unter").on_hover_text("Ein erkanntes oder getapptes Tempo darunter wird verdoppelt: Dann wurde nur jeder zweite Beat erkannt (typisch bei EDM).").changed() {
+                                c.show.audio.min_bpm = if on { crate::model::DEFAULT_MIN_BPM } else { 0.0 };
+                            }
+                            if on {
+                                ui.add(egui::DragValue::new(&mut c.show.audio.min_bpm).range(60.0..=140.0).speed(0.5).suffix(" BPM"));
+                            }
+                        });
                     });
                     ui.add_space(20.0);
                     ui.vertical(|ui| {
@@ -2097,21 +2239,26 @@ impl AutoLightApp {
                     });
                 });
                 ui.separator();
-                ui.label(RichText::new("Eigenes KI-Modell (lernt von dir)").strong());
-                ui.small(
-                    "Ein winziges neuronales Netz (ca. 300 Gewichte) läuft live mit und lernt, was du unter Drop, Breakdown usw. verstehst. \
-                     Drück während der Musik, was gerade läuft – die letzten 4 Sekunden werden zum Beispiel, das Modell trainiert sofort im Hintergrund \
-                     und wird auf diesem Rechner gespeichert. Sobald es zwei Abschnitte kennt und sich sicher ist, entscheidet es mit; \
-                     für Abschnitte, die es noch nie gezeigt bekam, bleiben die eingebauten Regeln zuständig.",
-                );
-                teach_buttons(ui, c, false);
+                ui.label(RichText::new(if c.show.ai_training_ui { "Eigenes KI-Modell (lernt von dir)" } else { "Eigenes KI-Modell" }).strong());
+                let training = c.show.ai_training_ui;
+                if training {
+                    ui.small(
+                        "Ein winziges neuronales Netz (ca. 300 Gewichte) läuft live mit und lernt, was du unter Drop, Breakdown usw. verstehst. \
+                         Drück während der Musik, was gerade läuft – die letzten 4 Sekunden werden zum Beispiel, das Modell trainiert sofort im Hintergrund \
+                         und wird auf diesem Rechner gespeichert. Sobald es zwei Abschnitte kennt und sich sicher ist, entscheidet es mit; \
+                         für Abschnitte, die es noch nie gezeigt bekam, bleiben die eingebauten Regeln zuständig.",
+                    );
+                    teach_buttons(ui, c, false);
+                }
                 let b = c.brain.clone();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("Beispiele: {} aus {} Korrekturen", b.examples, b.labels));
-                    for (k, s) in crate::brain::CLASSES.iter().enumerate() {
-                        ui.small(format!("{}: {}", s.label(), b.counts[k]));
-                    }
-                });
+                if training {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("Beispiele: {} aus {} Korrekturen", b.examples, b.labels));
+                        for (k, s) in crate::brain::CLASSES.iter().enumerate() {
+                            ui.small(format!("{}: {}", s.label(), b.counts[k]));
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     let rules = b.rules.map(|s| s.label()).unwrap_or("–");
                     ui.label(format!("Regeln sagen: {rules}"));
@@ -2119,10 +2266,11 @@ impl AutoLightApp {
                     match b.guess {
                         Some((s, p)) => ui.label(format!("Modell sagt: {} ({:.0} % sicher)", s.label(), p * 100.0)),
                         None if b.ready => ui.label("Modell sagt: – (wartet auf Musik)"),
-                        None => ui.label("Modell sagt: – (braucht mindestens zwei verschiedene Abschnitte)"),
+                        None if training => ui.label("Modell sagt: – (braucht mindestens zwei verschiedene Abschnitte)"),
+                        None => ui.label("Modell sagt: – (noch nicht trainiert)"),
                     };
                     ui.separator();
-                    if b.tested > 0 {
+                    if training && b.tested > 0 {
                         ui.label(format!("lag bei deinen Korrekturen {} von {} Mal schon richtig", b.hits, b.tested));
                     }
                     if b.training {
@@ -2134,7 +2282,7 @@ impl AutoLightApp {
                     if ui.checkbox(&mut on, "KI-Modell mitentscheiden lassen").changed() {
                         c.audio_ctl.brain_off = !on;
                     }
-                    if ui.button("Modell zurücksetzen").on_hover_text("Löscht alles, was das Modell gelernt hat.").clicked() {
+                    if training && ui.button("Modell zurücksetzen").on_hover_text("Löscht alles, was das Modell gelernt hat.").clicked() {
                         c.audio_ctl.brain_reset = true;
                         self.message = "KI-Modell zurückgesetzt".into();
                     }
@@ -2845,6 +2993,24 @@ impl AutoLightApp {
     fn ai_tab(&mut self, ui: &mut egui::Ui, c: &mut Core) {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("ai").show(ui, |ui| {
+                ui.heading("KI-Training");
+                egui::Frame::group(ui.style()).fill(Color32::from_rgb(28, 28, 38)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let on = c.show.ai_training_ui;
+                    let txt = RichText::new(if on { "KI-Training eingeblendet" } else { "KI-Training ausgeblendet" }).size(15.0).strong();
+                    if ui.add(egui::Button::new(txt).selected(on).min_size(Vec2::new(240.0, 30.0))).clicked() {
+                        c.show.ai_training_ui = !on;
+                        if on && self.tab == Tab::Training {
+                            self.tab = Tab::Ai;
+                        }
+                    }
+                    ui.small(
+                        "Blendet im ganzen Programm alles ein, womit du dem KI-Modell etwas beibringst: den Tab „KI-Training“, die „Das ist gerade …“-Knöpfe \
+                         in „Live“ und „Audio“, die Lern-Statistik, „Modell zurücksetzen“, die KI-Aktionen für die MIDI-Pads und die Anleitung, wie Claude trainiert. \
+                         Ist die KI fertig trainiert, lass es aus – das Gelernte bleibt und das Modell entscheidet weiter mit (Schalter im Tab „Audio“).",
+                    );
+                });
+                ui.add_space(8.0);
                 ui.heading("KI-Anbindung (MCP)");
                 ui.label("Über das Model Context Protocol kann eine KI (z. B. Claude) die Show lesen und Szenen erstellen, bearbeiten, löschen und live schalten.");
                 ui.add_space(6.0);
@@ -2886,6 +3052,7 @@ impl AutoLightApp {
                     }
                 });
                 ui.small("AutoLight muss dabei laufen; der stdio-Aufruf leitet die Anfragen an das laufende Programm weiter.");
+                if c.show.ai_training_ui {
                 ui.separator();
                 ui.label(RichText::new("Claude trainiert deine KI").strong().size(16.0));
                 ui.label("Ist Claude (oder eine andere KI) wie oben verbunden, kann sie das KI-Training für dich übernehmen: Songs hinzufügen, für jeden Takt sagen, was er ist (Intro, Build-Up, Drop …), das Beat-Raster korrigieren und das Modell trainieren – genau wie im Tab „KI-Training“.");
@@ -2902,6 +3069,7 @@ impl AutoLightApp {
                 if !c.show.mcp_enabled {
                     ui.colored_label(Color32::from_rgb(255, 200, 120), "Dafür oben „MCP-Server aktiv“ einschalten.");
                 }
+                }
                 ui.separator();
                 ui.label(RichText::new("Werkzeuge für die KI").strong());
                 for (n, d) in [
@@ -2916,6 +3084,9 @@ impl AutoLightApp {
                     ("get_song / label_bars / train_song", "Takte lesen, beschriften, Modell trainieren"),
                     ("set_grid / reanalyse_song", "Beat-Raster korrigieren, Song neu analysieren"),
                 ] {
+                    if !c.show.ai_training_ui && (d.starts_with("KI-Training") || d.contains("trainieren") || d.contains("Beat-Raster")) {
+                        continue;
+                    }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(n).monospace().color(ACCENT));
                         ui.label(d);
@@ -3154,6 +3325,7 @@ impl eframe::App for AutoLightApp {
                 c.programmer.solo.clear();
                 c.programmer.align = false;
             }
+            self.camera_requests(&mut c, ui.ctx());
             egui::Panel::top("top").show(ui, |ui| {
                 ui.add_space(4.0);
                 self.top_bar(ui, &mut c);
@@ -3162,6 +3334,10 @@ impl eframe::App for AutoLightApp {
             egui::Panel::bottom("bottom").show(ui, |ui| {
                 self.bottom_bar(ui, &c);
             });
+            if self.tab != Tab::Midi {
+                // learning a MIDI key only while the MIDI tab is open
+                c.midi.learn = None;
+            }
             match self.tab {
                 Tab::Live => self.live_tab(ui, &mut c),
                 Tab::Patch => self.patch_tab(ui, &mut c),
@@ -3172,6 +3348,7 @@ impl eframe::App for AutoLightApp {
                 Tab::Audio => self.audio_tab(ui, &mut c),
                 Tab::Training => self.training_tab(ui, &mut c),
                 Tab::Ai => self.ai_tab(ui, &mut c),
+                Tab::Midi => self.midi_tab(ui, &mut c),
             }
             if c.songs.dirty && self.persist && self.songs_saved.elapsed() > Duration::from_secs(2) {
                 self.songs_saved = Instant::now();
@@ -3189,6 +3366,12 @@ impl eframe::App for AutoLightApp {
 
     fn on_exit(&mut self) {
         self.player.stop();
+        // USB: one black frame before the program ends (wait a moment for it)
+        crate::usbdmx::SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+        let t0 = Instant::now();
+        while t0.elapsed() < std::time::Duration::from_millis(600) && !crate::usbdmx::USB_DONE.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         if self.persist {
             let mut c = lock(&self.shared);
             if c.songs.dirty {
@@ -3199,4 +3382,123 @@ impl eframe::App for AutoLightApp {
             let _ = save_show(&show, &self.save_path);
         }
     }
+}
+
+/// Network tab: the USB-DMX interface and OSC to a console.
+fn usb_and_osc(ui: &mut egui::Ui, c: &mut Core) {
+    ui.columns(2, |cols| {
+        let ui = &mut cols[0];
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(RichText::new("USB-DMX-Interface").strong());
+            ui.horizontal(|ui| {
+                ui.label("Gerät");
+                egui::ComboBox::from_id_salt("usb_driver").width(220.0).selected_text(c.show.net.usb.driver.label()).show_ui(ui, |ui| {
+                    for d in crate::model::UsbDriver::ALL {
+                        ui.selectable_value(&mut c.show.net.usb.driver, d, d.label());
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Anschluss");
+                let cur = c.show.net.usb.port.clone();
+                let label = if cur.is_empty() { "Automatisch".to_string() } else { cur.clone() };
+                egui::ComboBox::from_id_salt("usb_port").width(260.0).selected_text(label).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut c.show.net.usb.port, String::new(), "Automatisch");
+                    for p in &c.net.usb_ports {
+                        ui.selectable_value(&mut c.show.net.usb.port, p.clone(), p);
+                    }
+                });
+                if ui.small_button("⟳").on_hover_text("Nach USB-Geräten suchen").clicked() {
+                    c.net.usb_rescan = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Universum");
+                ui.add(egui::DragValue::new(&mut c.show.net.usb.universe).range(1..=32768));
+            });
+            if c.show.net.usb.driver != crate::model::UsbDriver::Aus {
+                let col = if c.net.usb_ok { Color32::LIGHT_GREEN } else { Color32::from_rgb(255, 190, 90) };
+                ui.colored_label(col, &c.net.usb_status);
+            }
+            ui.small("Sendet ein Universum direkt über das USB-Kabel (bis 40 Bilder/s, feste Taktung). Andere Licht-Programme müssen dafür geschlossen sein – nur eines kann das Interface benutzen. Beim Beenden wird schwarz gesendet.");
+            if c.show.net.usb.driver == crate::model::UsbDriver::OpenDmx {
+                ui.small("FTDI-Adapter: einfache USB-Seriell-Kabel mit RS-485-Treiber (Enttec Open DMX USB und Nachbauten). AutoLight erzeugt das DMX-Signal selbst (Break, 250 000 Baud, 8N2). Auf dem Mac erscheinen sie als /dev/cu.usbserial-…, unter Linux als /dev/ttyUSB…");
+            }
+        });
+        let ui = &mut cols[1];
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            let o = &mut c.show.net.osc;
+            ui.checkbox(&mut o.enabled, RichText::new("OSC senden (grandMA3 oder andere)").strong());
+            ui.horizontal(|ui| {
+                ui.label("Art");
+                let before = o.mode;
+                egui::ComboBox::from_id_salt("osc_mode").width(180.0).selected_text(o.mode.label()).show_ui(ui, |ui| {
+                    for m in crate::osc::OscMode::ALL {
+                        ui.selectable_value(&mut o.mode, m, m.label());
+                    }
+                });
+                // the usual prefix comes along unless it was changed by hand
+                if o.mode != before && o.prefix == before.default_prefix() {
+                    o.prefix = o.mode.default_prefix().into();
+                }
+                ui.label("Präfix");
+                ui.add(egui::TextEdit::singleline(&mut o.prefix).desired_width(80.0)).on_hover_text("Erster Teil jeder Adresse (gma3 → /gma3/cmd). Leer = ohne.");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Rechner");
+                ui.add(egui::TextEdit::singleline(&mut o.host).desired_width(120.0));
+                ui.label("Port");
+                ui.add(egui::DragValue::new(&mut o.port).range(1..=65535));
+            });
+            match o.mode {
+                crate::osc::OscMode::GrandMa3 => {
+                    egui::Grid::new("osc_ma_cmds").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                        ui.label("Tempo ändert sich");
+                        ui.add(egui::TextEdit::singleline(&mut o.bpm_cmd).desired_width(220.0).hint_text("z. B. Master 3.1 At BPM {bpm}"));
+                        ui.end_row();
+                        ui.label("Jeder Takt (Schlag 1)");
+                        ui.add(egui::TextEdit::singleline(&mut o.bar_cmd).desired_width(220.0).hint_text("z. B. Go+ Sequence 2"));
+                        ui.end_row();
+                        ui.label("Jeder Schlag");
+                        ui.add(egui::TextEdit::singleline(&mut o.beat_cmd).desired_width(220.0).hint_text("z. B. Go+ Sequence 1"));
+                        ui.end_row();
+                        ui.label("Fader = Musik-Stärke");
+                        ui.add(egui::TextEdit::singleline(&mut o.level_fader).desired_width(220.0).hint_text("z. B. Page1/Fader201"))
+                            .on_hover_text("Dieser Executor-Fader folgt der Stärke, mit der AutoLight gerade fährt (0–100).");
+                        ui.end_row();
+                    });
+                    egui::CollapsingHeader::new("Befehle beim Wechsel in einen Songteil").id_salt("osc_sections").show(ui, |ui| {
+                        egui::Grid::new("osc_ma_sections").num_columns(2).spacing([8.0, 3.0]).show(ui, |ui| {
+                            for sec in Section::SONG_ORDER {
+                                let key = crate::osc::section_key(sec);
+                                let mut text = o.section_cmds.get(&key).cloned().unwrap_or_default();
+                                ui.label(sec.label());
+                                if ui.add(egui::TextEdit::singleline(&mut text).desired_width(220.0).hint_text("z. B. Go Sequence 10")).changed() {
+                                    if text.trim().is_empty() {
+                                        o.section_cmds.remove(&key);
+                                    } else {
+                                        o.section_cmds.insert(key, text);
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                    let p = o.prefix.trim().trim_matches('/');
+                    let cmd_addr = if p.is_empty() { "/cmd".to_string() } else { format!("/{p}/cmd") };
+                    ui.small(format!("Jeder Befehl geht als Kommandozeile an {cmd_addr}. Platzhalter: {{bpm}}, {{bar}}, {{beat}}, {{section}}. Leere Felder senden nichts. In grandMA3: Menu › In & Out › OSC – eine Zeile mit der IP dieses Rechners und dem Port anlegen, Präfix wie hier, „Receive“ und „Receive Command“ einschalten, OSC aktivieren."));
+                }
+                crate::osc::OscMode::Generic => {
+                    let p = o.prefix.trim().trim_matches('/');
+                    let p = if p.is_empty() { String::new() } else { format!("/{p}") };
+                    ui.small(format!(
+                        "Sendet {p}/bpm (f), {p}/beat (i, 1–4, auf jeden Schlag), {p}/bar (i, auf jede Eins), {p}/section (s, z. B. drop) und {p}/level (f, 0–1). Für Resolume, TouchDesigner, QLC+, Chataigne und andere OSC-Empfänger."
+                    ));
+                }
+            }
+            if o.enabled {
+                ui.label(&c.net.osc_status);
+            }
+        });
+    });
 }

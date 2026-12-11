@@ -15,6 +15,21 @@ pub enum ViewMode {
 }
 
 impl ViewMode {
+    /// Name in saved camera views.
+    pub fn key(self) -> &'static str {
+        match self {
+            ViewMode::Persp => "3d",
+            ViewMode::Top => "top",
+            ViewMode::Front => "front",
+        }
+    }
+    pub fn from_key(k: &str) -> ViewMode {
+        match k {
+            "top" => ViewMode::Top,
+            "front" => ViewMode::Front,
+            _ => ViewMode::Persp,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             ViewMode::Persp => "3D",
@@ -36,6 +51,97 @@ pub struct Camera {
     pub labels: bool,
     /// frame the whole rig / the selection on the next draw
     pub fit: Option<Fit>,
+    /// flight to a saved view: from, to, start time (set on the first frame)
+    pub flight: Option<Flight>,
+}
+
+/// Camera position that can be flown between.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub dist: f32,
+    pub target: V3,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Flight {
+    from: Pose,
+    to: Pose,
+    start: Option<f64>,
+}
+
+/// How long the camera takes to fly to a saved view (seconds).
+const FLIGHT_SECONDS: f64 = 0.7;
+
+impl Camera {
+    pub fn pose(&self) -> Pose {
+        Pose { yaw: self.yaw, pitch: self.pitch, dist: self.dist, target: self.target }
+    }
+
+    fn set_pose(&mut self, p: Pose) {
+        self.yaw = p.yaw;
+        self.pitch = p.pitch;
+        self.dist = p.dist;
+        self.target = p.target;
+    }
+
+    /// The current position as a saved view.
+    pub fn save_as(&self, id: u64, name: impl Into<String>) -> CameraView {
+        let p = self.flight.map(|f| f.to).unwrap_or(self.pose());
+        CameraView { id, name: name.into(), mode: self.mode.key().into(), yaw: p.yaw, pitch: p.pitch, dist: p.dist, target: [p.target.x, p.target.y, p.target.z] }
+    }
+
+    /// Fly to a saved view (the view mode switches at once, the position glides).
+    pub fn go_to(&mut self, v: &CameraView) {
+        let mode = ViewMode::from_key(&v.mode);
+        let mut to = Pose { yaw: v.yaw, pitch: v.pitch, dist: v.dist, target: V3::from_arr(v.target) };
+        let from = self.pose();
+        // turn the short way round
+        let tau = std::f32::consts::TAU;
+        to.yaw = from.yaw + (to.yaw - from.yaw + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI;
+        self.dragging = None;
+        self.fit = None;
+        if mode != self.mode {
+            self.mode = mode;
+            self.set_pose(to);
+            self.flight = None;
+        } else {
+            self.flight = Some(Flight { from, to, start: None });
+        }
+    }
+
+    /// Does the camera show this saved view (or is it flying there)?
+    pub fn shows(&self, v: &CameraView) -> bool {
+        let p = self.flight.map(|f| f.to).unwrap_or(self.pose());
+        let dyaw = (p.yaw - v.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        self.mode.key() == v.mode
+            && dyaw.abs() < 0.01
+            && (p.pitch - v.pitch).abs() < 0.01
+            && (p.dist - v.dist).abs() < 0.02 * v.dist.max(1.0)
+            && (p.target - V3::from_arr(v.target)).len() < 0.02
+    }
+
+    fn fly(&mut self, time: f64) {
+        let Some(mut f) = self.flight else { return };
+        let start = *f.start.get_or_insert(time);
+        let k = ((time - start) / FLIGHT_SECONDS).clamp(0.0, 1.0) as f32;
+        let e = k * k * (3.0 - 2.0 * k);
+        let lerp = |a: f32, b: f32| a + (b - a) * e;
+        self.set_pose(Pose {
+            yaw: lerp(f.from.yaw, f.to.yaw),
+            pitch: lerp(f.from.pitch, f.to.pitch),
+            // distance on a log scale, so zooming feels even
+            dist: (lerp(f.from.dist.ln(), f.to.dist.ln())).exp(),
+            target: f.from.target.lerp(f.to.target, e),
+        });
+        if k >= 1.0 {
+            self.set_pose(f.to);
+            self.flight = None;
+        } else {
+            self.flight = Some(f);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +175,7 @@ impl Default for Camera {
             snap: 0.1,
             labels: false,
             fit: None,
+            flight: None,
         }
     }
 }
@@ -244,6 +351,17 @@ fn hull(mut pts: Vec<Pos2>) -> Vec<Pos2> {
     lower
 }
 
+/// Ends of the light line of a long, thin fixture (LED bar), None for any other.
+fn bar_ends(f: &Fixture, ty: Option<&FixtureType>) -> Option<(V3, V3)> {
+    let size = ty?.physical.size;
+    if size[0] < 4.0 * size[1].max(size[2]) {
+        return None;
+    }
+    let along = f.rotation().apply(V3::new(1.0, 0.0, 0.0)) * (size[0] * 0.47);
+    let head = f.head_pos(ty);
+    Some((head - along, head + along))
+}
+
 fn rgba(c: [f32; 3], a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(
         (c[0].clamp(0.0, 1.0) * 255.0) as u8,
@@ -332,6 +450,12 @@ pub fn draw(ui: &mut egui::Ui, cam: &mut Camera, show: &mut Show, live: &HashMap
     let rect = resp.rect;
     let painter = painter.with_clip_rect(rect);
     let mut result = ViewResult::default();
+    // the person takes over: a flight to a saved view stops where it is
+    let (dragged, scrolled) = ui.input(|i| (i.pointer.any_down(), i.smooth_scroll_delta.y != 0.0 || i.zoom_delta() != 1.0));
+    if cam.flight.is_some() && resp.hovered() && (dragged || scrolled) {
+        cam.flight = None;
+    }
+    cam.fly(time);
     if let Some(fit) = cam.fit.take() {
         frame(cam, show, if fit == Fit::Selection { opts.selected } else { &[] }, rect);
     }
@@ -351,7 +475,7 @@ pub fn draw(ui: &mut egui::Ui, cam: &mut Camera, show: &mut Show, live: &HashMap
                 }
             }
         }
-        for pt in &show.points {
+        for pt in show.points.iter() {
             if let Some((s, _)) = proj0.project(V3::from_arr(pt.pos)) {
                 let d = s.distance(p);
                 if d < 12.0 && best.map(|b| d < b.1).unwrap_or(true) {
@@ -596,12 +720,15 @@ pub fn draw(ui: &mut egui::Ui, cam: &mut Camera, show: &mut Show, live: &HashMap
     painter.add(Shape::mesh(mesh));
 
     let [sw, sh, sd] = show.stage;
-    let x0 = -(sw / 2.0 + 3.0);
-    let x1 = sw / 2.0 + 3.0;
+    let walls = show.walls;
+    // the floor grid stops at the walls of a closed room
+    let x0 = if walls.sides { -sw / 2.0 } else { -(sw / 2.0 + 3.0) };
+    let x1 = -x0;
     let z0 = -sd / 2.0;
-    let z1 = sd / 2.0 + 5.0;
-    // stage platform
-    let stage_poly: Vec<Pos2> = [V3::new(-sw / 2.0, 0.0, z0), V3::new(sw / 2.0, 0.0, z0), V3::new(sw / 2.0, 0.0, sd / 4.0), V3::new(-sw / 2.0, 0.0, sd / 4.0)]
+    let z1 = if walls.front { sd / 2.0 } else { sd / 2.0 + 5.0 };
+    // stage platform (in a closed room: the whole floor)
+    let z_stage = if walls.sides || walls.front { sd / 2.0 } else { sd / 4.0 };
+    let stage_poly: Vec<Pos2> = [V3::new(-sw / 2.0, 0.0, z0), V3::new(sw / 2.0, 0.0, z0), V3::new(sw / 2.0, 0.0, z_stage), V3::new(-sw / 2.0, 0.0, z_stage)]
         .iter()
         .filter_map(|p| proj.project(*p).map(|x| x.0))
         .collect();
@@ -623,14 +750,38 @@ pub fn draw(ui: &mut egui::Ui, cam: &mut Camera, show: &mut Show, live: &HashMap
         }
         z += 1.0;
     }
-    // back wall outline
-    for (a, b) in [
-        (V3::new(-sw / 2.0, 0.0, z0), V3::new(-sw / 2.0, sh, z0)),
-        (V3::new(sw / 2.0, 0.0, z0), V3::new(sw / 2.0, sh, z0)),
-        (V3::new(-sw / 2.0, sh, z0), V3::new(sw / 2.0, sh, z0)),
-    ] {
-        if let Some((a, b)) = proj.segment(a, b) {
-            painter.line_segment([a, b], Stroke::new(1.0, Color32::from_rgb(50, 50, 75)));
+    // walls: faint surfaces with an outline (the back wall alone stays an outline as before)
+    let (hw, hd) = (sw / 2.0, sd / 2.0);
+    let c = |x: f32, y: f32, z: f32| V3::new(x, y, z);
+    let mut quads: Vec<[V3; 4]> = vec![];
+    if walls.back {
+        quads.push([c(-hw, 0.0, -hd), c(hw, 0.0, -hd), c(hw, sh, -hd), c(-hw, sh, -hd)]);
+    }
+    if walls.front {
+        quads.push([c(-hw, 0.0, hd), c(hw, 0.0, hd), c(hw, sh, hd), c(-hw, sh, hd)]);
+    }
+    if walls.sides {
+        quads.push([c(-hw, 0.0, -hd), c(-hw, 0.0, hd), c(-hw, sh, hd), c(-hw, sh, -hd)]);
+        quads.push([c(hw, 0.0, -hd), c(hw, 0.0, hd), c(hw, sh, hd), c(hw, sh, -hd)]);
+    }
+    if walls.ceiling {
+        quads.push([c(-hw, sh, -hd), c(hw, sh, -hd), c(hw, sh, hd), c(-hw, sh, hd)]);
+    }
+    let room = walls.sides || walls.front || walls.ceiling;
+    let edge = Stroke::new(if room { 1.5 } else { 1.0 }, Color32::from_rgb(if room { 70 } else { 50 }, if room { 70 } else { 50 }, if room { 100 } else { 75 }));
+    for q in &quads {
+        let pts: Vec<Pos2> = q.iter().filter_map(|p| proj.project(*p).map(|x| x.0)).collect();
+        if room && pts.len() == 4 && cam.mode == ViewMode::Persp {
+            painter.add(Shape::convex_polygon(pts, Color32::from_rgba_unmultiplied(60, 60, 90, 28), Stroke::NONE));
+        }
+        for k in 0..4 {
+            // the floor edge of a wall is drawn by the grid already
+            if !room && k == 0 {
+                continue;
+            }
+            if let Some((a, b)) = proj.segment(q[k], q[(k + 1) % 4]) {
+                painter.line_segment([a, b], edge);
+            }
         }
     }
 
@@ -648,17 +799,110 @@ pub fn draw(ui: &mut egui::Ui, cam: &mut Camera, show: &mut Show, live: &HashMap
     }
     for (y, z, xa, xb) in rows {
         for dy in [0.05f32, 0.3] {
-            if let Some((a, b)) = proj.segment(V3::new(xa - 0.8, y + dy, z), V3::new(xb + 0.8, y + dy, z)) {
+            // in a closed room the bars end at the side walls
+            let (xa, xb) = if walls.sides { ((xa - 0.8).max(-hw), (xb + 0.8).min(hw)) } else { (xa - 0.8, xb + 0.8) };
+            if let Some((a, b)) = proj.segment(V3::new(xa, y + dy, z), V3::new(xb, y + dy, z)) {
                 painter.line_segment([a, b], Stroke::new(2.0, Color32::from_rgb(95, 95, 110)));
             }
         }
     }
 
     // ---- beams
+    // distance along a ray from `o` until it meets the floor or one of the walls, plus which
+    // surface it hit (0 floor, 1 ceiling, 2 back, 3 front, 4/5 sides, -1 none). In a closed
+    // room every side bounds the light, also the open ones (no wall behind the DJ, no ceiling
+    // drawn): nothing shines out of the room.
+    const MAX_LEN: f32 = 12.0;
+    let ray_len = |o: V3, d: V3| -> (f32, i8) {
+        let mut len = MAX_LEN;
+        let mut hit = -1i8;
+        let mut plane = |id: i8, dc: f32, hc: f32, at: f32| {
+            if dc.abs() > 1e-4 {
+                let t = ((at - hc) / dc).max(0.0);
+                if t < len {
+                    len = t;
+                    hit = id;
+                }
+            }
+        };
+        if d.y < 0.0 {
+            plane(0, d.y, o.y, 0.0);
+        }
+        if (room || walls.ceiling) && d.y > 0.0 {
+            plane(1, d.y, o.y, sh);
+        }
+        if (room || walls.back) && d.z < 0.0 {
+            plane(2, d.z, o.z, -hd);
+        }
+        if (room || walls.front) && d.z > 0.0 {
+            plane(3, d.z, o.z, hd);
+        }
+        if room || walls.sides {
+            plane(if d.x > 0.0 { 4 } else { 5 }, d.x, o.x, if d.x > 0.0 { hw } else { -hw });
+        }
+        (len, hit)
+    };
+    // a light cone from one point, or from a line of light (LED bar: `sources` are its ends)
+    let make_beam = |sources: &[V3], d: V3, half: f32, color: [f32; 3], strength: f32, gobo: bool| -> Option<Beam> {
+        let helper = if d.y.abs() < 0.9 { V3::new(0.0, 1.0, 0.0) } else { V3::new(1.0, 0.0, 0.0) };
+        let u = d.cross(helper).norm();
+        let w = d.cross(u).norm();
+        let tan_h = half.tan();
+        let mid = sources.iter().fold(V3::default(), |a, s| a + *s) * (1.0 / sources.len() as f32);
+        let (len, main_hit) = ray_len(mid, d);
+        let mut ring = vec![];
+        let mut core_ring = vec![];
+        let mut spot = vec![];
+        // the light spot is drawn only when the whole beam lands on one surface
+        let mut all_hit = main_hit >= 0;
+        let n = if sources.len() > 1 { 16 } else { 24 };
+        for o in sources {
+            for i in 0..n {
+                let a = std::f32::consts::TAU * i as f32 / n as f32;
+                let off = u * a.cos() + w * a.sin();
+                // each edge ray of the cone ends where it meets the floor / a wall
+                let edge = (d + off * tan_h).norm();
+                let (el, eh) = ray_len(*o, edge);
+                all_hit &= eh == main_hit;
+                if let Some((s, _)) = proj.project(*o + edge * el) {
+                    ring.push(s);
+                    spot.push(s);
+                }
+                let inner = (d + off * (tan_h * 0.45)).norm();
+                let (il, _) = ray_len(*o, inner);
+                if let Some((s, _)) = proj.project(*o + inner * il) {
+                    core_ring.push(s);
+                }
+            }
+        }
+        if !all_hit {
+            spot.clear();
+        }
+        let (_, depth) = proj.project(mid)?;
+        let apexes: Vec<Pos2> = sources.iter().filter_map(|o| proj.project(*o).map(|x| x.0)).collect();
+        if apexes.is_empty() {
+            return None;
+        }
+        let mut cone = ring;
+        cone.extend(apexes.iter().copied());
+        let mut core_pts = core_ring;
+        core_pts.extend(apexes.iter().copied());
+        Some(Beam {
+            depth,
+            cone: hull(cone),
+            core: hull(core_pts),
+            spot: hull(spot),
+            color,
+            strength,
+            gobo,
+            spot_center: if main_hit >= 0 { proj.project(mid + d * len).map(|x| x.0) } else { None },
+        })
+    };
     let mut beams: Vec<Beam> = vec![];
     for f in &show.fixtures {
-        let Some(v) = live.get(&f.id) else { continue };
         let ty = show.ty(&f.type_id);
+        let head = f.head_pos(ty);
+        let Some(v) = live.get(&f.id) else { continue };
         let moving = show.is_moving(f);
         let mut dim = v.dimmer;
         let has_light_color = v.color.iter().any(|c| *c > 0.02);
@@ -674,33 +918,18 @@ pub fn draw(ui: &mut egui::Ui, cam: &mut Camera, show: &mut Show, live: &HashMap
         if dim < 0.02 {
             continue;
         }
-        let head = f.head_pos(ty);
         let (pan, tilt) = if moving { (v.pan_deg, v.tilt_deg) } else { (0.0, 0.0) };
         let dir = f.beam_dir(pan, tilt);
         let base_angle = ty.map(|t| t.physical.beam_angle).unwrap_or(25.0);
         let angle = if moving { base_angle * (0.45 + 1.1 * v.zoom) * (1.0 - 0.6 * v.iris) } else { base_angle };
         let half = (angle * 0.5).to_radians().clamp(0.01, 1.2);
-        const MAX_LEN: f32 = 12.0;
-        // distance along a ray until it meets the floor or the back wall
-        let ray_len = |d: V3| -> (f32, bool) {
-            let mut len = MAX_LEN;
-            let mut hit = false;
-            if d.y < -0.02 {
-                let t = -head.y / d.y;
-                if t > 0.0 && t < len {
-                    len = t;
-                    hit = true;
-                }
-            }
-            if d.z < -0.02 {
-                let t = (z0 - head.z) / d.z;
-                if t > 0.0 && t < len {
-                    len = t;
-                    hit = true;
-                }
-            }
-            (len, hit)
-        };
+        // wide beams spread their light over a bigger area
+        let spread = (28.0 / angle.max(1.0)).clamp(0.25, 1.0);
+        // an LED bar shines from its whole length: one long beam
+        if let Some((a, b)) = bar_ends(f, ty) {
+            beams.extend(make_beam(&[a, b], dir, half, v.color, dim * spread, false));
+            continue;
+        }
         let prism_n = if v.prism > 0.5 { 3 } else { 1 };
         for k in 0..prism_n {
             let mut d = dir;
@@ -711,53 +940,7 @@ pub fn draw(ui: &mut egui::Ui, cam: &mut Camera, show: &mut Show, live: &HashMap
                 let a = std::f32::consts::TAU * k as f32 / 3.0 + (time as f32) * v.prism_rot * 3.0;
                 d = (d + (u * a.cos() + w * a.sin()) * 0.12).norm();
             }
-            let helper = if d.y.abs() < 0.9 { V3::new(0.0, 1.0, 0.0) } else { V3::new(1.0, 0.0, 0.0) };
-            let u = d.cross(helper).norm();
-            let w = d.cross(u).norm();
-            let (len, hits_floor) = ray_len(d);
-            let end = head + d * len;
-            let tan_h = half.tan();
-            let mut ring = vec![];
-            let mut core_ring = vec![];
-            let mut spot = vec![];
-            let mut all_hit = hits_floor;
-            for i in 0..24 {
-                let a = std::f32::consts::TAU * i as f32 / 24.0;
-                let off = u * a.cos() + w * a.sin();
-                // each edge ray of the cone ends where it meets the floor / back wall
-                let edge = (d + off * tan_h).norm();
-                let (el, eh) = ray_len(edge);
-                all_hit &= eh;
-                let p = head + edge * el;
-                if let Some((s, _)) = proj.project(p) {
-                    ring.push(s);
-                    spot.push(s);
-                }
-                let inner = (d + off * (tan_h * 0.45)).norm();
-                let (il, _) = ray_len(inner);
-                if let Some((s, _)) = proj.project(head + inner * il) {
-                    core_ring.push(s);
-                }
-            }
-            if !all_hit {
-                spot.clear();
-            }
-            let Some((apex, depth)) = proj.project(head) else { continue };
-            let mut cone = ring.clone();
-            cone.push(apex);
-            let mut core_pts = core_ring.clone();
-            core_pts.push(apex);
-            beams.push(Beam {
-                depth,
-                cone: hull(cone),
-                core: hull(core_pts),
-                spot: hull(spot),
-                color: v.color,
-                // wide beams spread their light over a bigger area
-                strength: dim / prism_n as f32 * (28.0 / angle.max(1.0)).clamp(0.25, 1.0),
-                gobo: v.gobo > 0,
-                spot_center: if hits_floor { proj.project(end).map(|x| x.0) } else { None },
-            });
+            beams.extend(make_beam(&[head], d, half, v.color, dim / prism_n as f32 * spread, v.gobo > 0));
         }
     }
     beams.sort_by(|a, b| b.depth.partial_cmp(&a.depth).unwrap_or(std::cmp::Ordering::Equal));
@@ -824,7 +1007,16 @@ pub fn draw(ui: &mut egui::Ui, cam: &mut Camera, show: &mut Show, live: &HashMap
                 painter.rect_filled(Rect::from_center_size(bs, Vec2::new(px * 1.8, px * 0.6)), 2.0, Color32::from_rgb(38, 38, 46));
             }
         }
-        if moving {
+        if let Some((a, b)) = bar_ends(f, ty).and_then(|(a, b)| Some((proj.project(a)?.0, proj.project(b)?.0))) {
+            // LED bar: a long housing with a strip of light
+            let thick = match cam.mode {
+                ViewMode::Persp => (0.09 * proj.f / depth).clamp(3.0, 12.0),
+                _ => (0.09 * proj.scale).clamp(3.0, 12.0),
+            };
+            painter.line_segment([a, b], Stroke::new(thick + 2.0, Color32::from_rgb(90, 90, 105)));
+            painter.line_segment([a, b], Stroke::new(thick, Color32::from_rgb(30, 30, 38)));
+            painter.line_segment([a, b], Stroke::new((thick * 0.45).max(1.5), lit));
+        } else if moving {
             painter.circle_filled(hs, px, Color32::from_rgb(30, 30, 38));
             painter.circle_stroke(hs, px, Stroke::new(1.0, Color32::from_rgb(90, 90, 105)));
             painter.circle_filled(hs, px * 0.55, lit);
@@ -946,4 +1138,37 @@ fn frame(cam: &mut Camera, show: &Show, ids: &[u64], rect: Rect) {
         ViewMode::Front => ext.y.max(ext.x / aspect) / 0.9,
     }
     .clamp(1.5, 120.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_flies_to_a_saved_view() {
+        let mut cam = Camera::default();
+        let saved = Camera { yaw: 2.0, pitch: 0.8, dist: 6.0, target: V3::new(1.0, 1.0, -2.0), ..Default::default() }.save_as(1, "DJ");
+        assert!(!cam.shows(&saved));
+        cam.go_to(&saved);
+        // counts as there while flying, arrives after the flight time
+        assert!(cam.shows(&saved));
+        cam.fly(10.0);
+        assert!((cam.yaw - Camera::default().yaw).abs() < 1e-4, "starts where it was");
+        cam.fly(10.0 + FLIGHT_SECONDS / 2.0);
+        assert!(cam.yaw > 0.6 && cam.yaw < 2.0, "half way: {}", cam.yaw);
+        cam.fly(10.0 + FLIGHT_SECONDS);
+        assert!(cam.flight.is_none());
+        let p = cam.pose();
+        assert!((p.yaw - 2.0).abs() < 1e-4 && p.pitch == 0.8 && p.dist == 6.0 && p.target == V3::new(1.0, 1.0, -2.0), "{p:?}");
+        // another view mode switches at once
+        let top = Camera { mode: ViewMode::Top, dist: 9.0, ..Default::default() }.save_as(2, "oben");
+        cam.go_to(&top);
+        assert_eq!(cam.mode, ViewMode::Top);
+        assert!(cam.flight.is_none() && cam.shows(&top) && !cam.shows(&saved));
+        // a full turn more is the same view, and the camera takes the short way
+        let mut turned = saved.clone();
+        turned.yaw += std::f32::consts::TAU;
+        cam.go_to(&saved);
+        assert!(cam.shows(&turned));
+    }
 }

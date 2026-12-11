@@ -26,6 +26,22 @@ fn main() {
         .collect();
     assets.sort();
     files.extend(assets);
+    // the change log and the documentation, if there
+    for f in ["CHANGELOG.md", ".gitignore"] {
+        files.push(f.to_string());
+    }
+    for dir in ["docs"] {
+        let mut more: Vec<String> = fs::read_dir(root.join(dir))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| !n.starts_with('.'))
+            .map(|n| format!("{dir}/{n}"))
+            .collect();
+        more.sort();
+        files.extend(more);
+    }
     let mut out = String::from("/// AutoLight's source code: (path, contents).\npub const SOURCES: &[(&str, &[u8])] = &[\n");
     for f in &files {
         let abs = root.join(f);
@@ -48,4 +64,7 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=build.rs");
+    for f in ["CHANGELOG.md", ".gitignore", "docs"] {
+        println!("cargo:rerun-if-changed={f}");
+    }
 }

@@ -218,11 +218,16 @@ pub struct Control {
     /// random fixtures flash while held
     pub random_strobe_hold: bool,
     pub locks: HashMap<SlotId, u64>,
+    /// held on a MIDI pad (kept apart from the buttons on screen, which are read every frame)
+    pub pad_flash: bool,
+    pub pad_strobe: bool,
+    pub pad_random: bool,
+    pub pad_blackout: bool,
 }
 
 impl Default for Control {
     fn default() -> Self {
-        Control { intensity: 0.6, master: 1.0, auto: true, blackout: false, flash: false, strobe_hold: false, random_strobe_hold: false, locks: HashMap::new() }
+        Control { intensity: 0.6, master: 1.0, auto: true, blackout: false, flash: false, strobe_hold: false, random_strobe_hold: false, locks: HashMap::new(), pad_flash: false, pad_strobe: false, pad_random: false, pad_blackout: false }
     }
 }
 
@@ -308,6 +313,14 @@ pub struct NetStatus {
     pub sent_universes: Vec<u32>,
     /// Art-Net packets (ArtAddress) the output thread should unicast: (node ip, packet)
     pub to_send: Vec<(String, Vec<u8>)>,
+    /// USB-DMX output: what it is doing, whether frames go out, serial ports found
+    pub usb_status: String,
+    pub usb_ok: bool,
+    pub usb_ports: Vec<String>,
+    /// look for USB ports again now
+    pub usb_rescan: bool,
+    /// OSC output (grandMA3 or generic)
+    pub osc_status: String,
 }
 
 pub struct Core {
@@ -318,6 +331,14 @@ pub struct Core {
     pub director: Director,
     pub live: HashMap<u64, Values>,
     pub dmx: BTreeMap<u32, [u8; 512]>,
+    /// screenshot preview only: raw DMX held on single fixtures (from their first channel on)
+    pub dmx_hold: HashMap<u64, Vec<u8>>,
+    /// screenshot preview only: when set, every other fixture stays dark
+    pub preview_solo: Vec<u64>,
+    /// a camera view the Live view should switch to (MIDI): "cam:<id>", "cam_next", "cam_prev"
+    pub camera_request: Option<String>,
+    /// the saved camera view the Live view shows right now (for the pad lights)
+    pub camera_active: Option<u64>,
     pub net: NetStatus,
     pub audio_ctl: AudioControl,
     pub brain: BrainStatus,
@@ -329,6 +350,7 @@ pub struct Core {
     pub discover_now: bool,
     pub output_enabled: bool,
     pub show_rev: u64,
+    pub midi: crate::midi::MidiStatus,
 }
 
 impl Core {
@@ -341,6 +363,10 @@ impl Core {
             director: Director::default(),
             live: HashMap::new(),
             dmx: BTreeMap::new(),
+            dmx_hold: HashMap::new(),
+            preview_solo: vec![],
+            camera_request: None,
+            camera_active: None,
             net: NetStatus::default(),
             audio_ctl: AudioControl::default(),
             brain: BrainStatus::default(),
@@ -352,6 +378,7 @@ impl Core {
             discover_now: true,
             output_enabled: true,
             show_rev: 0,
+            midi: Default::default(),
         }
     }
 

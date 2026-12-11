@@ -102,7 +102,7 @@ fn audio_thread(shared: Shared) {
     let mut guess: Option<(Section, f32)> = None;
     let mut last_taught: Option<Section> = None;
     loop {
-        let (want, gain, restart, refresh, taps, lock_bpm, nudge, set_one, teach, brain_reset, brain_off) = {
+        let (want, gain, restart, refresh, taps, lock_bpm, nudge, set_one, teach, brain_reset, brain_off, min_bpm) = {
             let mut c = lock(&shared);
             let r = std::mem::take(&mut c.audio_ctl.restart);
             let f = std::mem::take(&mut c.refresh_devices);
@@ -111,7 +111,7 @@ fn audio_thread(shared: Shared) {
             let one = std::mem::take(&mut c.audio_ctl.set_one);
             let teach = c.audio_ctl.teach.take();
             let reset = std::mem::take(&mut c.audio_ctl.brain_reset);
-            (c.show.audio.device.clone(), c.show.audio.gain, r, f, taps, c.audio_ctl.bpm_lock, n, one, teach, reset, c.audio_ctl.brain_off)
+            (c.show.audio.device.clone(), c.show.audio.gain, r, f, taps, c.audio_ctl.bpm_lock, n, one, teach, reset, c.audio_ctl.brain_off, c.show.audio.min_bpm)
         };
         let training = {
             let mut brain = crate::brain::lock_global();
@@ -164,6 +164,7 @@ fn audio_thread(shared: Shared) {
             current = Some(want.clone());
             last = Instant::now();
         }
+        analyzer.min_bpm = min_bpm;
         analyzer.set_control(&taps, lock_bpm, nudge);
         // what the beat-grid training learned (tempo range, beat offset, beat-1 clues)
         analyzer.learned = crate::grid::learned();
@@ -374,6 +375,8 @@ pub struct Analyzer {
     level_db: f32,
     last_tap: Option<Instant>,
     lock_bpm: Option<f32>,
+    /// tempos below this are doubled (0 = off), from the show's audio settings
+    pub min_bpm: f32,
     /// what the beat-grid training learned (grid.rs); built-in values until set
     pub learned: Learned,
     /// newest beat-1 clues: (beat number, how many beats ago it was, clues per candidate)
@@ -483,6 +486,7 @@ impl Analyzer {
             level_db: -90.0,
             last_tap: None,
             lock_bpm: None,
+            min_bpm: 0.0,
             learned: Learned::default(),
             meter_sample: None,
             phrase_sample: None,
@@ -500,6 +504,16 @@ impl Analyzer {
         }
     }
 
+    /// Doubles a tempo below `min_bpm` (half-time detection: only every second beat heard).
+    pub fn double_slow(&self, mut bpm: f32) -> f32 {
+        if self.min_bpm > 1.0 && bpm > 1.0 {
+            while bpm < self.min_bpm {
+                bpm *= 2.0;
+            }
+        }
+        bpm
+    }
+
     pub fn set_control(&mut self, taps: &[Instant], lock_bpm: Option<f32>, nudge: f64) {
         self.lock_bpm = lock_bpm;
         if let Some(b) = lock_bpm {
@@ -512,7 +526,7 @@ impl Analyzer {
                 let recent: Vec<&Instant> = taps.iter().filter(|x| x.elapsed().as_secs_f32() < 4.0).collect();
                 if recent.len() >= 3 {
                     let span = recent[recent.len() - 1].duration_since(*recent[0]).as_secs_f32();
-                    let bpm = 60.0 * (recent.len() - 1) as f32 / span.max(0.01);
+                    let bpm = self.double_slow(60.0 * (recent.len() - 1) as f32 / span.max(0.01));
                     if (40.0..=220.0).contains(&bpm) {
                         self.bpm = bpm;
                         self.bpm_hist.clear();
@@ -1231,7 +1245,7 @@ impl Analyzer {
         let denom = a - 2.0 * b + c;
         let shift = if denom.abs() > 1e-9 { (0.5 * (a - c) / denom).clamp(-0.5, 0.5) } else { 0.0 };
         let lag = l as f32 + shift;
-        let est = self.learned.fold(60.0 * self.fps / lag);
+        let est = self.double_slow(self.learned.fold(60.0 * self.fps / lag));
         self.conf = (b / (sum_pos / cnt.max(1.0) + 1e-9) / 4.0).clamp(0.0, 1.0);
         self.bpm_hist.push_back(est);
         if self.bpm_hist.len() > 9 {
@@ -1636,6 +1650,36 @@ mod tests {
         assert!((bpm_at_10s - 126.0).abs() < 2.0, "bpm after 10 s = {bpm_at_10s}");
         assert!((s.bpm - 126.0).abs() < 2.0, "bpm = {}", s.bpm);
         assert!(sections.contains("Drop"), "sections: {sections:?}");
+    }
+
+    /// A plain kick at 90 BPM: heard as is without the limit, doubled to 180 with it (in EDM
+    /// such a tempo means only every second beat was found).
+    #[test]
+    fn slow_tempo_is_doubled() {
+        let sr = 44100.0;
+        let run = |min_bpm: f32| -> f32 {
+            let mut an = Analyzer::new(sr);
+            an.min_bpm = min_bpm;
+            let spb = sr * 60.0 / 90.0;
+            let mut bpm = 0.0;
+            for i in 0..(sr * 20.0) as usize {
+                let t = (i as f32 % spb) / sr;
+                let x = (t * 55.0 * std::f32::consts::TAU).sin() * (-t * 18.0).exp() * 0.8;
+                if let Some(s) = an.push(x) {
+                    bpm = s.bpm;
+                }
+            }
+            bpm
+        };
+        let plain = run(0.0);
+        let doubled = run(100.0);
+        assert!((plain - 90.0).abs() < 2.0, "without the limit: {plain}");
+        assert!((doubled - 180.0).abs() < 3.0, "with the limit: {doubled}");
+        let mut an = Analyzer::new(sr);
+        an.min_bpm = 100.0;
+        assert_eq!(an.double_slow(87.0), 174.0);
+        assert_eq!(an.double_slow(45.0), 180.0);
+        assert_eq!(an.double_slow(128.0), 128.0);
     }
 
     /// A demo whose build-up ends in two silent beats: that pause is a fake drop, followed by
